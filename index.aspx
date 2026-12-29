@@ -434,7 +434,7 @@
 </div>
 
 <script>
-var state = { wb:null, name:null, result:null };
+var state = { mode:null, u8:null, entries:null, sheetMap:null, sheetNames:[], ss:null, wb:null, name:null, result:null };
 
 /* ---------- utilidades ---------- */
 function norm(s){
@@ -493,32 +493,383 @@ function colIdx(letter){
 function cfg(id){ return document.getElementById(id).value; }
 function cfgInt(id,dflt){ var n=parseInt(cfg(id),10); return isNaN(n)?dflt:n; }
 
-function findSheet(wb, candidates){
+function findSheetName(names, candidates){
   for(var j=0;j<candidates.length;j++){
     var target=norm(candidates[j]);
-    for(var i=0;i<wb.SheetNames.length;i++){ if(norm(wb.SheetNames[i])===target) return wb.SheetNames[i]; }
+    for(var i=0;i<names.length;i++){ if(norm(names[i])===target) return names[i]; }
   }
   for(var j2=0;j2<candidates.length;j2++){
     var t2=norm(candidates[j2]);
-    for(var i2=0;i2<wb.SheetNames.length;i2++){ if(norm(wb.SheetNames[i2]).indexOf(t2)>-1) return wb.SheetNames[i2]; }
+    for(var i2=0;i2<names.length;i2++){ if(norm(names[i2]).indexOf(t2)>-1) return names[i2]; }
   }
   return null;
 }
-function aoa(wb,name){
-  return XLSX.utils.sheet_to_json(wb.Sheets[name],{header:1,raw:true,defval:null,blankrows:false});
+
+/* ---------- leitor OOXML em streaming (suporta CJI3 gigantes com milhoes de celulas) ---------- */
+function decodeXmlEntities(s){
+  if(!s || s.indexOf("&")<0) return s;
+  return s
+    .replace(/&#x([0-9a-fA-F]+);/g,function(_,h){ return String.fromCodePoint(parseInt(h,16)); })
+    .replace(/&#(\d+);/g,function(_,d){ return String.fromCodePoint(parseInt(d,10)); })
+    .replace(/&lt;/g,"<").replace(/&gt;/g,">").replace(/&quot;/g,"\"").replace(/&apos;/g,"'").replace(/&amp;/g,"&");
+}
+
+function parseZipDirectory(u8){
+  var dv=new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  var eocd=-1, minPos=Math.max(0, u8.byteLength-65557);
+  for(var i=u8.byteLength-22;i>=minPos;i--){
+    if(dv.getUint32(i,true)===0x06054b50){ eocd=i; break; }
+  }
+  if(eocd<0) throw new Error("Arquivo ZIP/XLSX invalido (diretorio central nao encontrado).");
+
+  var cdCount=dv.getUint16(eocd+10,true);
+  var cdSize=dv.getUint32(eocd+12,true);
+  var cdOffset=dv.getUint32(eocd+16,true);
+
+  if(cdCount===0xFFFF || cdOffset===0xFFFFFFFF || cdSize===0xFFFFFFFF){
+    var loc=eocd-20;
+    if(loc>=0 && dv.getUint32(loc,true)===0x07064b50 && typeof dv.getBigUint64==="function"){
+      var z64Off=Number(dv.getBigUint64(loc+8,true));
+      if(dv.getUint32(z64Off,true)===0x06064b50){
+        cdCount=Number(dv.getBigUint64(z64Off+32,true));
+        cdSize=Number(dv.getBigUint64(z64Off+40,true));
+        cdOffset=Number(dv.getBigUint64(z64Off+48,true));
+      }
+    }
+  }
+
+  var dec=new TextDecoder("utf-8");
+  var entries=Object.create(null);
+  var pos=cdOffset;
+  for(var k=0;k<cdCount;k++){
+    if(pos+46>u8.byteLength || dv.getUint32(pos,true)!==0x02014b50) break;
+    var method=dv.getUint16(pos+10,true);
+    var compSize=dv.getUint32(pos+20,true);
+    var uncompSize=dv.getUint32(pos+24,true);
+    var nameLen=dv.getUint16(pos+28,true);
+    var extraLen=dv.getUint16(pos+30,true);
+    var commLen=dv.getUint16(pos+32,true);
+    var lfhOffset=dv.getUint32(pos+42,true);
+    var name=dec.decode(u8.subarray(pos+46, pos+46+nameLen));
+
+    if((compSize===0xFFFFFFFF || uncompSize===0xFFFFFFFF || lfhOffset===0xFFFFFFFF) && typeof dv.getBigUint64==="function"){
+      var ex=pos+46+nameLen, exEnd=ex+extraLen;
+      while(ex+4<=exEnd){
+        var eid=dv.getUint16(ex,true), esz=dv.getUint16(ex+2,true);
+        if(eid===0x0001){
+          var p=ex+4;
+          if(uncompSize===0xFFFFFFFF){ uncompSize=Number(dv.getBigUint64(p,true)); p+=8; }
+          if(compSize===0xFFFFFFFF){ compSize=Number(dv.getBigUint64(p,true)); p+=8; }
+          if(lfhOffset===0xFFFFFFFF){ lfhOffset=Number(dv.getBigUint64(p,true)); p+=8; }
+          break;
+        }
+        ex+=4+esz;
+      }
+    }
+
+    entries[name.replace(/\\/g,"/").toLowerCase()]={ name:name, method:method, compSize:compSize, uncompSize:uncompSize, lfhOffset:lfhOffset };
+    pos+=46+nameLen+extraLen+commLen;
+  }
+  return entries;
+}
+
+function getZipSlice(u8, entry){
+  var dv=new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  var off=entry.lfhOffset;
+  if(dv.getUint32(off,true)!==0x04034b50) throw new Error("Cabecalho local ZIP invalido para "+entry.name);
+  var nameLen=dv.getUint16(off+26,true);
+  var extraLen=dv.getUint16(off+28,true);
+  var start=off+30+nameLen+extraLen;
+  return u8.subarray(start, start+entry.compSize);
+}
+
+async function streamZipText(u8, entry, onChunk){
+  var raw=getZipSlice(u8, entry);
+  var dec=new TextDecoder("utf-8");
+  if(entry.method===0){
+    var step0=4*1024*1024;
+    for(var i=0;i<raw.byteLength;i+=step0){
+      var s0=dec.decode(raw.subarray(i, Math.min(i+step0, raw.byteLength)), {stream:i+step0<raw.byteLength});
+      if(s0) onChunk(s0);
+    }
+    var tail0=dec.decode(); if(tail0) onChunk(tail0);
+    return;
+  }
+  if(entry.method!==8) throw new Error("Metodo ZIP nao suportado ("+entry.method+") em "+entry.name);
+
+  var ds=new DecompressionStream("deflate-raw");
+  var writer=ds.writable.getWriter();
+  var reader=ds.readable.getReader();
+  var writeErr=null;
+  var writePromise=(async function(){
+    try{
+      var step=1024*1024;
+      for(var off=0;off<raw.byteLength;off+=step){
+        await writer.write(raw.subarray(off, Math.min(off+step, raw.byteLength)));
+      }
+      await writer.close();
+    }catch(e){ writeErr=e; }
+  })();
+
+  while(true){
+    var res=await reader.read();
+    if(res.done) break;
+    var str=dec.decode(res.value, {stream:true});
+    if(str) onChunk(str);
+  }
+  var tail=dec.decode(); if(tail) onChunk(tail);
+  await writePromise;
+  if(writeErr) throw writeErr;
+}
+
+async function readZipTextSmall(u8, entry){
+  var parts=[];
+  await streamZipText(u8, entry, function(c){ parts.push(c); });
+  return parts.join("");
+}
+
+function resolveSheetTarget(target){
+  var t=String(target||"").replace(/\\/g,"/");
+  try{ t=decodeURIComponent(t); }catch(e){}
+  if(t.charAt(0)==="/") t=t.slice(1);
+  else if(t.indexOf("../")===0) t=t.replace(/^(\.\.\/)+/,"");
+  else if(t.toLowerCase().indexOf("xl/")!==0) t="xl/"+t;
+  return t.toLowerCase();
+}
+
+function getXmlAttr(str, start, end, attrName){
+  var key=" "+attrName+"=", p=str.indexOf(key, start);
+  if(p<0 || p>=end) return null;
+  var qPos=p+key.length, q=str.charAt(qPos);
+  if(q!=="\"" && q!=="'") return null;
+  var qEnd=str.indexOf(q, qPos+1);
+  if(qEnd<0 || qEnd>=end) return null;
+  return str.slice(qPos+1, qEnd);
+}
+
+async function readSharedStrings(u8, entries){
+  var entry=entries["xl/sharedstrings.xml"];
+  if(!entry) return [];
+  var ss=[], leftover="", pfx=null;
+  var siOpen, siClose, tOpen, tClose, rOpen1, rOpen2, tRe;
+  await streamZipText(u8, entry, function(chunk){
+    var buf=leftover+chunk;
+    if(pfx===null){
+      var m=buf.match(/<((?:[\w-]+:)?)sst\b/);
+      pfx=m?m[1]:"";
+      siOpen="<"+pfx+"si"; siClose="</"+pfx+"si>";
+      tOpen="<"+pfx+"t";   tClose="</"+pfx+"t>";
+      rOpen1="<"+pfx+"r>"; rOpen2="<"+pfx+"r ";
+      tRe=new RegExp("<"+pfx.replace(/[.*+?^${}()|[\]\\]/g,"\\$&")+"t\\b[^>]*>([\\s\\S]*?)<\\/"+pfx.replace(/[.*+?^${}()|[\]\\]/g,"\\$&")+"t>","g");
+    }
+    var lastEnd=buf.lastIndexOf(siClose);
+    if(lastEnd<0){ leftover=buf; return; }
+    var complete=buf.slice(0, lastEnd+siClose.length);
+    leftover=buf.slice(lastEnd+siClose.length);
+    var pos=0;
+    while(true){
+      var a=complete.indexOf(siOpen, pos);
+      if(a<0) break;
+      var chA=complete.charCodeAt(a+siOpen.length);
+      if(chA!==32 && chA!==62 && chA!==47){ pos=a+siOpen.length; continue; }
+      var gt=complete.indexOf(">", a);
+      if(gt<0) break;
+      if(complete.charCodeAt(gt-1)===47){ ss.push(""); pos=gt+1; continue; }
+      var b=complete.indexOf(siClose, gt+1);
+      if(b<0) break;
+      var inner=complete.slice(gt+1, b);
+      if(inner.indexOf(rOpen1)<0 && inner.indexOf(rOpen2)<0){
+        var t1=inner.indexOf(tOpen);
+        if(t1<0) ss.push("");
+        else {
+          var tgt=inner.indexOf(">", t1);
+          if(tgt<0 || inner.charCodeAt(tgt-1)===47) ss.push("");
+          else {
+            var t2=inner.indexOf(tClose, tgt+1);
+            ss.push(t2<0?"":decodeXmlEntities(inner.slice(tgt+1, t2)));
+          }
+        }
+      } else {
+        var acc="", tm;
+        tRe.lastIndex=0;
+        while((tm=tRe.exec(inner))!==null) acc+=tm[1];
+        ss.push(decodeXmlEntities(acc));
+      }
+      pos=b+siClose.length;
+    }
+  });
+  return ss;
+}
+
+async function streamSheetRows(u8, entry, ss, neededCols, headerRow, onRow, onProgress){
+  var maxCol=-1;
+  for(var i=0;i<neededCols.length;i++) if(neededCols[i]>maxCol) maxCol=neededCols[i];
+  if(maxCol<0) return;
+  var needIdx=new Uint8Array(maxCol+1);
+  for(var j=0;j<neededCols.length;j++) if(neededCols[j]>=0) needIdx[neededCols[j]]=1;
+
+  var leftover="", curRowNum=0, seenRows=0, pfx=null;
+  var rowOpen, rowClose, cOpen, cClose, vOpen, vClose, tRe;
+
+  await streamZipText(u8, entry, function(chunk){
+    var buf=leftover+chunk;
+    if(pfx===null){
+      var m=buf.match(/<((?:[\w-]+:)?)sheetData\b/);
+      pfx=m?m[1]:"";
+      rowOpen="<"+pfx+"row"; rowClose="</"+pfx+"row>";
+      cOpen="<"+pfx+"c";     cClose="</"+pfx+"c>";
+      vOpen="<"+pfx+"v";     vClose="</"+pfx+"v>";
+      var ep=pfx.replace(/[.*+?^${}()|[\]\\]/g,"\\$&");
+      tRe=new RegExp("<"+ep+"t\\b[^>]*>([\\s\\S]*?)<\\/"+ep+"t>","g");
+    }
+    var lastEnd=buf.lastIndexOf(rowClose);
+    if(lastEnd<0){ leftover=buf; return; }
+    var complete=buf.slice(0, lastEnd+rowClose.length);
+    leftover=buf.slice(lastEnd+rowClose.length);
+
+    var pos=0, len=complete.length;
+    while(pos<len){
+      var rStart=complete.indexOf(rowOpen, pos);
+      if(rStart<0) break;
+      var chR=complete.charCodeAt(rStart+rowOpen.length);
+      if(chR!==32 && chR!==62 && chR!==47){ pos=rStart+rowOpen.length; continue; }
+      var rGt=complete.indexOf(">", rStart);
+      if(rGt<0) break;
+
+      var rAttr=getXmlAttr(complete, rStart+rowOpen.length, rGt, "r");
+      curRowNum=rAttr ? (parseInt(rAttr,10)||curRowNum+1) : (curRowNum+1);
+
+      if(complete.charCodeAt(rGt-1)===47){ pos=rGt+1; continue; }
+      var rEnd=complete.indexOf(rowClose, rGt+1);
+      if(rEnd<0) break;
+
+      if(curRowNum>headerRow){
+        var cPos=rGt+1, colIdx=-1, rowVals=null;
+        while(cPos<rEnd){
+          var cStart=complete.indexOf(cOpen, cPos);
+          if(cStart<0 || cStart>=rEnd) break;
+          var chC=complete.charCodeAt(cStart+cOpen.length);
+          if(chC!==32 && chC!==62 && chC!==47){ cPos=cStart+cOpen.length; continue; }
+          var cGt=complete.indexOf(">", cStart);
+          if(cGt<0 || cGt>=rEnd) break;
+          var selfClose=complete.charCodeAt(cGt-1)===47;
+
+          var cIdx=colIdx+1;
+          var rCell=getXmlAttr(complete, cStart+cOpen.length, cGt, "r");
+          if(rCell){
+            var colNum=0;
+            for(var p=0;p<rCell.length;p++){
+              var cc=rCell.charCodeAt(p);
+              if(cc>=65 && cc<=90) colNum=colNum*26+(cc-64);
+              else if(cc>=97 && cc<=122) colNum=colNum*26+(cc-96);
+              else break;
+            }
+            if(colNum>0) cIdx=colNum-1;
+          }
+          colIdx=cIdx;
+
+          var nextPos;
+          if(selfClose){
+            nextPos=cGt+1;
+          } else {
+            var cEnd=complete.indexOf(cClose, cGt+1);
+            nextPos=(cEnd>=0 && cEnd<rEnd) ? cEnd+cClose.length : rEnd;
+
+            if(cIdx<=maxCol && needIdx[cIdx]){
+              var cType=getXmlAttr(complete, cStart+cOpen.length, cGt, "t") || "";
+              var val=null;
+              if(cType==="inlineStr"){
+                var innerC=complete.slice(cGt+1, nextPos);
+                var accT="", tm2;
+                tRe.lastIndex=0;
+                while((tm2=tRe.exec(innerC))!==null) accT+=tm2[1];
+                val=decodeXmlEntities(accT);
+              } else {
+                var vStart=complete.indexOf(vOpen, cGt+1);
+                if(vStart>=0 && vStart<nextPos){
+                  var vGt=complete.indexOf(">", vStart);
+                  if(vGt>=0 && vGt<nextPos && complete.charCodeAt(vGt-1)!==47){
+                    var vEnd=complete.indexOf(vClose, vGt+1);
+                    if(vEnd>=0 && vEnd<nextPos){
+                      var rawV=complete.slice(vGt+1, vEnd);
+                      if(cType==="s") val=ss[parseInt(rawV,10)];
+                      else if(cType==="str" || cType==="e") val=decodeXmlEntities(rawV);
+                      else if(cType==="b") val=(rawV==="1");
+                      else { var num=Number(rawV); val=isNaN(num)?rawV:num; }
+                    }
+                  }
+                }
+              }
+              if(val!==null && val!==undefined){
+                if(!rowVals) rowVals=Object.create(null);
+                rowVals[cIdx]=val;
+              }
+            }
+          }
+          cPos=nextPos;
+        }
+        if(rowVals) onRow(curRowNum, rowVals);
+      }
+
+      seenRows++;
+      if(onProgress && (seenRows % 25000 === 0)) onProgress(seenRows);
+      pos=rEnd+rowClose.length;
+    }
+  });
+}
+
+async function iterateSheetRows(sheetName, neededCols, headerRow, onRow, onProgress){
+  if(state.mode==="stream"){
+    var entry=state.sheetMap[sheetName];
+    if(!entry) throw new Error("Arquivo XML da guia '"+sheetName+"' nao encontrado dentro do XLSX.");
+    await streamSheetRows(state.u8, entry, state.ss, neededCols, headerRow, onRow, onProgress);
+    return;
+  }
+  var ws=state.wb && state.wb.Sheets ? state.wb.Sheets[sheetName] : null;
+  if(!ws) throw new Error("Nao foi possivel ler a guia '"+sheetName+"' (guia vazia ou excedeu o limite do leitor legado).");
+  if(Array.isArray(ws["!data"])){
+    var data=ws["!data"];
+    for(var r=headerRow;r<data.length;r++){
+      var dr=data[r]; if(!dr) continue;
+      var obj=null;
+      for(var k=0;k<neededCols.length;k++){
+        var ci=neededCols[k]; if(ci<0) continue;
+        var cell=dr[ci];
+        if(cell && cell.v!==undefined && cell.v!==null){
+          if(!obj) obj=Object.create(null);
+          obj[ci]=cell.v;
+        }
+      }
+      if(obj) onRow(r+1, obj);
+    }
+    return;
+  }
+  var rows=XLSX.utils.sheet_to_json(ws,{header:1,raw:true,defval:null,blankrows:true});
+  for(var i=headerRow;i<rows.length;i++){
+    var rr=rows[i]; if(!rr) continue;
+    var obj2=null;
+    for(var k2=0;k2<neededCols.length;k2++){
+      var ci2=neededCols[k2]; if(ci2<0) continue;
+      if(rr[ci2]!==undefined && rr[ci2]!==null){
+        if(!obj2) obj2=Object.create(null);
+        obj2[ci2]=rr[ci2];
+      }
+    }
+    if(obj2) onRow(i+1, obj2);
+  }
 }
 
 /* ---------- nucleo da validacao ---------- */
-function processar(){
-  var wb=state.wb;
+async function processar(setStatus){
+  var notify=function(msg){ if(typeof setStatus==="function") setStatus(msg); };
   var TOL=Math.abs(toNum(cfg("c-tol"))) || 0;
 
-  var nRecl  = findSheet(wb,["Reclassificacoes","Reclassificacao","Reclass"]);
-  var nSaldo = findSheet(wb,["SALDO DO PEP","Saldo PEP","Saldo"]);
-  var nCji3  = findSheet(wb,["CJI3","CJI 3"]);
-  if(!nRecl)  throw new Error("Nao encontrei a guia 'Reclassificacoes'. Guias do arquivo: "+wb.SheetNames.join(", "));
-  if(!nSaldo) throw new Error("Nao encontrei a guia 'SALDO DO PEP'. Guias do arquivo: "+wb.SheetNames.join(", "));
-  if(!nCji3)  throw new Error("Nao encontrei a guia 'CJI3'. Guias do arquivo: "+wb.SheetNames.join(", "));
+  var nRecl  = findSheetName(state.sheetNames,["Reclassificacoes","Reclassificacao","Reclass"]);
+  var nSaldo = findSheetName(state.sheetNames,["SALDO DO PEP","Saldo PEP","Saldo"]);
+  var nCji3  = findSheetName(state.sheetNames,["CJI3","CJI 3"]);
+  if(!nRecl)  throw new Error("Nao encontrei a guia 'Reclassificacoes'. Guias do arquivo: "+state.sheetNames.join(", "));
+  if(!nSaldo) throw new Error("Nao encontrei a guia 'SALDO DO PEP'. Guias do arquivo: "+state.sheetNames.join(", "));
+  if(!nCji3)  throw new Error("Nao encontrei a guia 'CJI3'. Guias do arquivo: "+state.sheetNames.join(", "));
 
   var cOri=colIdx(cfg("c-origem")), cDes=colIdx(cfg("c-destino")), cCls=colIdx(cfg("c-classe")), cVal=colIdx(cfg("c-valor"));
   var cUni=colIdx(cfg("c-unid")), cApr=colIdx(cfg("c-aprov"));      // opcionais: -1 desliga
@@ -530,17 +881,21 @@ function processar(){
 
   var hR=cfgInt("c-hdr-recl",1), hS=cfgInt("c-hdr-saldo",1), hJ=cfgInt("c-hdr-cji3",1);
 
+  if(state.mode==="stream" && !state.ss){
+    notify("Lendo textos da planilha...");
+    state.ss=await readSharedStrings(state.u8, state.entries);
+  }
+
   /* --- 1) guia Reclassificacoes --- */
-  var rowsR=aoa(wb,nRecl);
+  notify("Lendo "+nRecl+"...");
   var recl=[], qa=[], totalGeral=0, nTexto=0, nEspaco=0, nInval=0, nMask=0, totalInval=0;
-  for(var i=hR;i<rowsR.length;i++){
-    var r=rowsR[i]||[];
+  var colsR=[cOri,cDes,cCls,cVal]; if(cUni>=0) colsR.push(cUni); if(cApr>=0) colsR.push(cApr);
+  await iterateSheetRows(nRecl, colsR, hR, function(linha, r){
     var rawOri=r[cOri], rawDes=r[cDes], rawVal=r[cVal];
     var origem=keyPep(rawOri), destino=keyPep(rawDes), classe=txt(r[cCls]);
     var unidade=cUni>=0?txt(r[cUni]):"", aprovador=cApr>=0?txt(r[cApr]):"";
     var valBranco=(rawVal==null||String(rawVal).trim()==="");
-    if(!origem && !destino && !classe && valBranco) continue;         // linha em branco
-    var linha=i+1;                                                      // numero da linha no Excel
+    if(!origem && !destino && !classe && valBranco) return;         // linha em branco
     var valor=valBranco?NaN:toNum(rawVal);
     var motivo=[];                                                      // motivos de bloqueio da linha
     if(valBranco){ motivo.push("VALOR EM BRANCO"); qa.push({lvl:"err",linha:linha,msg:"Valor em branco na coluna "+cfg("c-valor").toUpperCase()+". Linha bloqueada e excluida das somas."}); }
@@ -565,40 +920,43 @@ function processar(){
     else totalGeral+=valor;
     recl.push({linha:linha,origem:origem,destino:destino,classe:classe,valor:valor,unidade:unidade,aprovador:aprovador,
                inval:inval,motivo:motivo.join(" + "),foraMask:foraMask});
-  }
+  });
   if(!recl.length) throw new Error("Nenhuma linha de reclassificacao encontrada na guia '"+nRecl+"'.");
   if(nTexto) qa.push({lvl:"warn",linha:null,msg:nTexto+" valor(es) da coluna "+cfg("c-valor").toUpperCase()+" estao gravados como TEXTO (nao somam no Excel). A validacao converteu corretamente."});
   if(nEspaco) qa.push({lvl:"warn",linha:null,msg:nEspaco+" PEP(s) de origem com espaco sobrando no inicio/fim. A validacao aplicou trim."});
 
   /* --- 2) guia SALDO DO PEP --- */
-  var rowsS=aoa(wb,nSaldo);
-  var saldoPep={}, nSaldoLin=0, dupPep={};
-  for(var s=hS;s<rowsS.length;s++){
-    var rs=rowsS[s]||[];
-    var p=keyPep(rs[sPep]); if(!p) continue;
+  notify("Lendo "+nSaldo+"...");
+  var saldoPep=Object.create(null), nSaldoLin=0, dupPep=Object.create(null);
+  await iterateSheetRows(nSaldo, [sPep,sVal], hS, function(linha, rs){
+    var p=keyPep(rs[sPep]); if(!p) return;
     var v=toNum(rs[sVal]); if(isNaN(v)) v=0;
     if(Object.prototype.hasOwnProperty.call(saldoPep,p)) dupPep[p]=(dupPep[p]||1)+1;
     saldoPep[p]=(saldoPep[p]||0)+v;
     nSaldoLin++;
-  }
+  });
+  if(!nSaldoLin) throw new Error("Nenhum PEP encontrado na guia '"+nSaldo+"' (verifique a coluna do Elemento PEP na configuracao).");
   var dupList=Object.keys(dupPep);
   if(dupList.length) qa.push({lvl:"warn",linha:null,msg:"Guia SALDO DO PEP: "+dupList.length+" PEP(s) em mais de uma linha (saldos somados): "+dupList.slice(0,10).join(", ")+(dupList.length>10?"...":"")+"."});
 
   /* --- 3) guia CJI3 --- */
-  var rowsJ=aoa(wb,nCji3);
-  var saldoCls={}, clsPorPep={}, pepCji3={}, nCjiLin=0;
-  for(var j=hJ;j<rowsJ.length;j++){
-    var rj=rowsJ[j]||[];
-    var p2=keyPep(rj[jPep]); if(!p2) continue;
+  notify("Lendo "+nCji3+"...");
+  var saldoCls=Object.create(null), clsPorPep=Object.create(null), pepCji3=Object.create(null), nCjiLin=0;
+  await iterateSheetRows(nCji3, [jPep,jCls,jVal], hJ, function(linha, rj){
+    var p2=keyPep(rj[jPep]); if(!p2) return;
     var cl=txt(rj[jCls]);
     var v2=toNum(rj[jVal]); if(isNaN(v2)) v2=0;
     var k=p2+"\u0000"+cl;
     saldoCls[k]=(saldoCls[k]||0)+v2;
     pepCji3[p2]=true;
-    if(!clsPorPep[p2]) clsPorPep[p2]={};
+    if(!clsPorPep[p2]) clsPorPep[p2]=Object.create(null);
     clsPorPep[p2][cl]=(clsPorPep[p2][cl]||0)+v2;
     nCjiLin++;
-  }
+  }, function(seen){
+    notify("Lendo "+nCji3+" ("+seen.toLocaleString("pt-BR")+" linhas)...");
+  });
+  if(!nCjiLin) throw new Error("Nenhum lancamento encontrado na guia '"+nCji3+"' (verifique a coluna do Elemento PEP na configuracao).");
+  notify("Calculando validacao...");
 
   /* --- 4) agregacoes --- */
   var totPep={}, totPC={}, linhasPC={}, aprPep={}, uniPep={}, maskPep={};
@@ -1144,23 +1502,64 @@ function formatCols(ws,nRows,cols,z){
 function showMsg(t){ var m=document.getElementById("msg"); m.textContent=t; m.className="msg show error"; }
 function clearMsg(){ document.getElementById("msg").className="msg"; }
 
-function readWorkbook(file){
-  return new Promise(function(res,rej){
-    var fr=new FileReader();
-    fr.onload=function(e){ try{ res(XLSX.read(new Uint8Array(e.target.result),{type:"array",cellDates:true})); }catch(err){ rej(err); } };
-    fr.onerror=rej;
-    fr.readAsArrayBuffer(file);
-  });
+async function loadWorkbookFast(file){
+  var ab=await file.arrayBuffer();
+  var u8=new Uint8Array(ab);
+  var isZip=(u8.length>=4 && u8[0]===0x50 && u8[1]===0x4B && u8[2]===0x03 && u8[3]===0x04);
+  if(isZip && typeof DecompressionStream==="function"){
+    var entries=parseZipDirectory(u8);
+    var wbEntry=entries["xl/workbook.xml"], relsEntry=entries["xl/_rels/workbook.xml.rels"];
+    if(wbEntry && relsEntry){
+      var wbXml=await readZipTextSmall(u8, wbEntry);
+      var relsXml=await readZipTextSmall(u8, relsEntry);
+      var rels=Object.create(null);
+      var relRe=/<(?:[\w-]+:)?Relationship\b([^>]+)\/?>/g, rm;
+      while((rm=relRe.exec(relsXml))!==null){
+        var attrsR=" "+rm[1]+" ";
+        var idR=getXmlAttr(attrsR,0,attrsR.length,"Id");
+        var tgR=getXmlAttr(attrsR,0,attrsR.length,"Target");
+        if(idR && tgR) rels[idR]=tgR;
+      }
+      var sheetMap=Object.create(null), sheetNames=[];
+      var shRe=/<(?:[\w-]+:)?sheet\b([^>]+)\/?>/g, sm;
+      while((sm=shRe.exec(wbXml))!==null){
+        var attrsS=" "+sm[1]+" ";
+        var sName=decodeXmlEntities(getXmlAttr(attrsS,0,attrsS.length,"name")||"");
+        var rId=getXmlAttr(attrsS,0,attrsS.length,"r:id") || getXmlAttr(attrsS,0,attrsS.length,"id");
+        if(sName && rId && rels[rId]){
+          var tgt=resolveSheetTarget(rels[rId]);
+          if(entries[tgt]){ sheetNames.push(sName); sheetMap[sName]=entries[tgt]; }
+        }
+      }
+      if(sheetNames.length){
+        return { mode:"stream", u8:u8, entries:entries, sheetMap:sheetMap, sheetNames:sheetNames, ss:null, wb:null };
+      }
+    }
+  }
+  var wb=XLSX.read(u8,{type:"array",cellDates:true,dense:true,WTF:true});
+  return { mode:"xlsx", u8:null, entries:null, sheetMap:null, sheetNames:wb.SheetNames.slice(), ss:null, wb:wb };
 }
+
 function loadFile(file){
   clearMsg();
-  var drop=document.getElementById("drop-x"), meta=document.getElementById("meta-x");
-  readWorkbook(file).then(function(wb){
-    state.wb=wb; state.name=file.name;
-    drop.classList.add("loaded"); meta.classList.remove("hidden");
-    meta.textContent="OK: "+file.name+"  -  guias: "+wb.SheetNames.join(", ");
-    document.getElementById("btn-run").disabled=false;
-  }).catch(function(err){ showMsg("Erro ao ler "+file.name+": "+err.message); });
+  var drop=document.getElementById("drop-x"), meta=document.getElementById("meta-x"), btn=document.getElementById("btn-run");
+  btn.disabled=true;
+  meta.classList.remove("hidden");
+  meta.textContent="Carregando "+file.name+"...";
+  loadWorkbookFast(file).then(function(loaded){
+    state.mode=loaded.mode; state.u8=loaded.u8; state.entries=loaded.entries;
+    state.sheetMap=loaded.sheetMap; state.sheetNames=loaded.sheetNames;
+    state.ss=null; state.wb=loaded.wb; state.name=file.name;
+    var mb=(file.size/(1024*1024)).toFixed(1).replace(".",",");
+    drop.classList.add("loaded");
+    meta.textContent="OK: "+file.name+" ("+mb+" MB)  -  guias: "+state.sheetNames.join(", ");
+    btn.disabled=false;
+  }).catch(function(err){
+    drop.classList.remove("loaded");
+    meta.classList.add("hidden");
+    showMsg("Erro ao ler "+file.name+": "+err.message);
+    console.error(err);
+  });
 }
 
 window.addEventListener("dragover",function(e){ e.preventDefault(); }, false);
@@ -1189,14 +1588,19 @@ document.addEventListener("DOMContentLoaded",function(){
   drop.addEventListener("drop",function(e){ e.preventDefault(); drop.classList.remove("drag"); if(e.dataTransfer.files[0]) loadFile(e.dataTransfer.files[0]); });
   inp.addEventListener("change",function(e){ if(e.target.files[0]) loadFile(e.target.files[0]); });
 
-  document.getElementById("btn-run").addEventListener("click",function(){
+  document.getElementById("btn-run").addEventListener("click",async function(){
     clearMsg();
     var btn=this; btn.disabled=true; btn.textContent="Processando...";
-    setTimeout(function(){
-      try{ processar(); document.getElementById("results").scrollIntoView({behavior:"smooth"}); }
-      catch(err){ showMsg("Erro ao processar: "+err.message); console.error(err); }
+    try{
+      await new Promise(function(r){ setTimeout(r,20); });
+      await processar(function(msg){ btn.textContent=msg; });
+      document.getElementById("results").scrollIntoView({behavior:"smooth"});
+    }catch(err){
+      showMsg("Erro ao processar: "+err.message);
+      console.error(err);
+    }finally{
       btn.disabled=false; btn.innerHTML="&#9889; Validar";
-    },30);
+    }
   });
   document.getElementById("btn-download").addEventListener("click",baixar);
   document.getElementById("btn-reset").addEventListener("click",function(){ location.reload(); });
